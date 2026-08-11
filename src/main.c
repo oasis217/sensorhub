@@ -58,11 +58,11 @@ static int cmd_led(const struct shell* sh, size_t argc, char** argv) {
 
     char *endptr;
     long idx = strtol(argv[2],&endptr,10);
-
+    
     if( *endptr != '\0' || idx < 0 || idx >= (long)NUM_LEDS) {
         shell_error(sh,"index must be 0..%d", (int)NUM_LEDS - 1);
         return -EINVAL;
-    }
+    }    
 
     const struct gpio_dt_spec *led = &leds[idx];
 
@@ -72,8 +72,22 @@ static int cmd_led(const struct shell* sh, size_t argc, char** argv) {
         gpio_pin_set_dt(led,0);
     } else if (strcmp(argv[1], "toggle") == 0) {
         gpio_pin_toggle_dt(led);
+    } else if (strcmp(argv[1], "blink") == 0) {
+
+        // First get the num of counts
+        long blink_count = strtol(argv[3],&endptr,10);
+        if (*endptr != '\0' || blink_count < 0) {
+           shell_error(sh,"blink count must be a valid integer greater than 0\n");
+           return -EINVAL; 
+        }
+
+        for(size_t i=0; i<blink_count; i++) {
+            gpio_pin_toggle_dt(led);
+            k_msleep(100);
+        }
+
     } else {
-        shell_error(sh, "action must be on|off|toggle");
+        shell_error(sh, "action must be on|off|toggle|blink");
         return -EINVAL;
     }
 
@@ -86,7 +100,7 @@ static int cmd_led(const struct shell* sh, size_t argc, char** argv) {
 /* assemble the command tree */
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_sensorhub, 
     SHELL_CMD(temp,NULL,"Read the on-die temperature.", cmd_temp),
-    SHELL_CMD_ARG(led, NULL, "Drive an LED: led <on|off|toggle> <0-3>", cmd_led, 3, 0),
+    SHELL_CMD_ARG(led, NULL, "Drive an LED: led <on|off|toggle|blink> <0-3> <blink_count>", cmd_led, 4, 0),
     SHELL_SUBCMD_SET_END
 );
 
