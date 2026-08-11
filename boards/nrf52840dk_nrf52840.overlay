@@ -1,0 +1,7 @@
+/ {
+	aliases {
+		status-led = &led0;
+		user-button = &button0;
+		heartbeat-led = &led3;
+	};
+};
