@@ -41,6 +41,9 @@ static struct sensor_value latest_temp;
 static bool latest_valid;
 
 
+K_MUTEX_DEFINE(temp_mutex); /* guards latest temp + latest valid */
+K_SEM_DEFINE(sample_ready,0,1); /* producer to consumer signaling new sample value */
+
 /* ---------Sampler Thread --------- */
 static void sampler_thread(void *p1, void *p2, void *p3) {
 
@@ -55,8 +58,12 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
         if( (sensor_sample_fetch(temp_dev) == 0) &&
             (sensor_channel_get(temp_dev, SENSOR_CHAN_DIE_TEMP, &t) == 0) ) 
         {
+            k_mutex_lock(&temp_mutex, K_FOREVER);
             latest_temp = t;
             latest_valid = true;
+            k_mutex_unlock(&temp_mutex);
+
+            k_sem_give(&sample_ready);
         }
 
         k_msleep(SAMPLE_PERIOD_MS);
@@ -76,7 +83,16 @@ static void reporter_thread(void *p1, void *p2, void *p3) {
     while(1) {
 
         if(latest_valid) {
-            struct sensor_value t = latest_temp;
+
+            k_sem_take(&sample_ready, K_FOREVER);
+
+
+            struct sensor_value t;
+            k_mutex_lock(&temp_mutex, K_FOREVER);
+            t = latest_temp;
+            k_mutex_unlock(&temp_mutex);
+            
+            
             bool hot = (t.val1 >= HOT_THRESHOLD_C);
             if(hot) {
                 gpio_pin_set_dt(&leds[HOT_LED_INDEX], 1);
@@ -111,7 +127,14 @@ static int cmd_temp(const struct shell *sh, size_t argc, char **argv) {
         return 0;
     }
 
-    struct sensor_value t = latest_temp;
+    struct sensor_value t;
+    bool valid;
+
+    k_mutex_lock(&temp_mutex,K_FOREVER);
+    t = latest_temp;
+    valid = latest_valid;
+    k_mutex_unlock(&temp_mutex);
+
     shell_print(sh, "Die temperature: %d.%06d C", t.val1, t.val2);
     return 0;
 
