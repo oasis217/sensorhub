@@ -181,6 +181,7 @@ static void button_pressed_isr(const struct device *port,
     }
     // else we submit it to work-queue and note the updated time
     last_ms = now;
+    atomic_inc(&stat_button_presses);
     k_work_submit_to_queue(&button_wq, &button_work);
 
 }
@@ -233,10 +234,11 @@ static int cmd_stats(const struct shell *sh, size_t argc, char **argv) {
 
     ARG_UNUSED(argc); ARG_UNUSED(argv);
 
-    shell_print(sh, "processed: %u, dropped: %u, queued: %u",
+    shell_print(sh, "processed: %u, dropped: %u, queued: %u, button_press: %u",
                 (unsigned)atomic_get(&stat_count),
                 (unsigned)atomic_get(&stat_dropped),
-                k_msgq_num_used_get(&temp_msgq));
+                k_msgq_num_used_get(&temp_msgq),
+            (unsigned)atomic_get(&stat_button_presses));
 
     print_milli(sh, "latest", (int32_t)atomic_get(&stat_latest_milli));
     print_milli(sh, "latest", (int32_t)atomic_get(&stat_max_milli));
