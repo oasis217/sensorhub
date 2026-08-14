@@ -1,6 +1,11 @@
 #include "syscalls/device.h"
+#include "zephyr/pm/state.h"
+#include "zephyr/sys/atomic_types.h"
 #include "zephyr/toolchain.h"
 #include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>   /* strtol, llabs */
+#include <string.h>   /* strcmp */
 #include <stdio.h>
 #include <sys/errno.h>
 #include <zephyr/kernel.h>
@@ -8,10 +13,8 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/shell/shell.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
-
-
-
 
 
 /* Node identifiers from the aliases we added in the overlay. Hyphens in an
@@ -20,7 +23,6 @@
 /* Resolve the sensor's device object at compile time */
 #define TEMP_NODE           DT_NODELABEL(temp)
 static const struct device *const temp_dev = DEVICE_DT_GET(TEMP_NODE);
-
 
 static const struct gpio_dt_spec leds[] = {
     GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios),
@@ -33,16 +35,29 @@ static const struct gpio_dt_spec leds[] = {
 
 #define HOT_LED_INDEX       2   /* LED3 lights up when hot.*/
 #define HOT_THRESHOLD_C     30  /* degree Celsius*/
-#define SAMPLE_PERIOD_MS    1000
+#define SAMPLE_PERIOD_MS    250
 #define REPORT_PERIOD_MS    500
-
-/* Shared latest readings, UNSYNCHRONIZED ON PURPOSE */
-static struct sensor_value latest_temp;
-static bool latest_valid;
+#define MSGQ_DEPTH          8
 
 
-K_MUTEX_DEFINE(temp_mutex); /* guards latest temp + latest valid */
-K_SEM_DEFINE(sample_ready,0,1); /* producer to consumer signaling new sample value */
+/* The message that flows from sample thread to reporter thread (copied into the queue) */
+struct temp_sample {
+    int64_t             uptime_ms;
+    struct sensor_value value;
+};
+
+K_MSGQ_DEFINE(temp_msgq, sizeof(struct temp_sample), MSGQ_DEPTH, 4);
+
+/* Lock-free summary of the shell:
+
+Use atomic_t for single-word shared state that may be accessed by multiple threads or ISRs without using a mutex.
+*/
+#define MILLI_INVALID   INT32_MIN
+static atomic_t stat_latest_milli   = ATOMIC_INIT(MILLI_INVALID);
+static atomic_t stat_max_milli      = ATOMIC_INIT(MILLI_INVALID);
+static atomic_t stat_count          = ATOMIC_INIT(0);   /* processed by reporter */ 
+static atomic_t stat_dropped        = ATOMIC_INIT(0);   /* dropped by sampler */
+
 
 /* ---------Sampler Thread --------- */
 static void sampler_thread(void *p1, void *p2, void *p3) {
@@ -58,12 +73,12 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
         if( (sensor_sample_fetch(temp_dev) == 0) &&
             (sensor_channel_get(temp_dev, SENSOR_CHAN_DIE_TEMP, &t) == 0) ) 
         {
-            k_mutex_lock(&temp_mutex, K_FOREVER);
-            latest_temp = t;
-            latest_valid = true;
-            k_mutex_unlock(&temp_mutex);
+            struct temp_sample s = { .uptime_ms = k_uptime_get(),  .value = t};
 
-            k_sem_give(&sample_ready);
+            /* Never block the sampler: drop and count if the queue is full */
+            if (k_msgq_put(&temp_msgq, &s, K_NO_WAIT) != 0) {
+                atomic_inc(&stat_dropped);
+            }
         }
 
         k_msleep(SAMPLE_PERIOD_MS);
@@ -82,26 +97,24 @@ static void reporter_thread(void *p1, void *p2, void *p3) {
 
     while(1) {
 
-        if(latest_valid) {
+        struct temp_sample s;
 
-            k_sem_take(&sample_ready, K_FOREVER);
+        /* Block until a sample is available - no polling , no seperate semaphore */
+        k_msgq_get(&temp_msgq, &s, K_FOREVER);
 
+        int32_t milli = (int32_t)sensor_value_to_milli(&s.value);
 
-            struct sensor_value t;
-            k_mutex_lock(&temp_mutex, K_FOREVER);
-            t = latest_temp;
-            k_mutex_unlock(&temp_mutex);
-            
-            
-            bool hot = (t.val1 >= HOT_THRESHOLD_C);
-            if(hot) {
-                gpio_pin_set_dt(&leds[HOT_LED_INDEX], 1);
-            } else {
-                gpio_pin_set_dt(&leds[HOT_LED_INDEX], 0);
-            }
+        if(s.value.val1 >= HOT_THRESHOLD_C) {
+            gpio_pin_set_dt(&leds[HOT_LED_INDEX], 1);
+        } else {
+            gpio_pin_set_dt(&leds[HOT_LED_INDEX], 0);
         }
 
-        k_msleep(REPORT_PERIOD_MS);
+        atomic_set(&stat_latest_milli, milli);
+        if (milli > (int32_t)atomic_get(&stat_max_milli)) {
+            atomic_set(&stat_max_milli,milli);  // single write, plain set is safe
+        }
+        atomic_inc(&stat_count);
 
     }
 
@@ -116,28 +129,42 @@ K_THREAD_DEFINE(report_id, 1024, reporter_thread, NULL , NULL, NULL, 7, 0, 0);
 
 
 
+/* --------------------- shell ------------------------  */
+static void print_milli(const struct shell *sh, const char *label, int32_t m ) {
+
+    if (m == MILLI_INVALID) {
+        shell_print(sh, "%s: --", label);
+    } else {
+        shell_print(sh, "%s: %d.%03d C", label, m/1000, (int)(llabs(m) % 1000));
+    }
+
+}
+
+
 /* Sensorhub temperature */
 static int cmd_temp(const struct shell *sh, size_t argc, char **argv) {
 
     ARG_UNUSED(argc);
     ARG_UNUSED(argv);
 
-    if(!latest_valid) {
-        shell_warn(sh,"no reading yet");
-        return 0;
-    }
-
-    struct sensor_value t;
-    bool valid;
-
-    k_mutex_lock(&temp_mutex,K_FOREVER);
-    t = latest_temp;
-    valid = latest_valid;
-    k_mutex_unlock(&temp_mutex);
-
-    shell_print(sh, "Die temperature: %d.%06d C", t.val1, t.val2);
+    print_milli(sh, "Die temperature", (int32_t)atomic_get(&stat_latest_milli));
     return 0;
 
+}
+
+
+static int cmd_stats(const struct shell *sh, size_t argc, char **argv) {
+
+    ARG_UNUSED(argc); ARG_UNUSED(argv);
+
+    shell_print(sh, "processed: %u, dropped: %u, queued: %u",
+                (unsigned)atomic_get(&stat_count),
+                (unsigned)atomic_get(&stat_dropped),
+                k_msgq_num_used_get(&temp_msgq));
+
+    print_milli(sh, "latest", (int32_t)atomic_get(&stat_latest_milli));
+    print_milli(sh, "latest", (int32_t)atomic_get(&stat_max_milli));
+    return 0;
 }
 
 /* Sensor hub leds <on|off|toggle> <0-3> --- */
@@ -175,7 +202,8 @@ static int cmd_led(const struct shell* sh, size_t argc, char** argv) {
 /* assemble the command tree */
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_sensorhub, 
     SHELL_CMD(temp,NULL,"Read the latest on-die temperature.", cmd_temp),
-    SHELL_CMD_ARG(led, NULL, "Drive an LED: led <on|off|toggle|blink> <0-3> <blink_count>", cmd_led, 4, 0),
+    SHELL_CMD(stats,NULL,"Show sampling statistics.", cmd_stats),
+    SHELL_CMD_ARG(led, NULL, "Drive an LED: led <on|off|toggle|blink> <0-3> <blink_count>", cmd_led, 3, 0),
     SHELL_SUBCMD_SET_END
 );
 
