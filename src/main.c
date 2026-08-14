@@ -1,6 +1,5 @@
 #include "syscalls/device.h"
 #include "zephyr/kernel/thread_stack.h"
-#include "zephyr/pm/state.h"
 #include "zephyr/sys/atomic_types.h"
 #include "zephyr/toolchain.h"
 #include <stddef.h>
@@ -16,6 +15,10 @@
 #include <zephyr/shell/shell.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/logging/log.h>
+
+
+LOG_MODULE_REGISTER(sensorhub, LOG_LEVEL_INF);
 
 
 #define HOT_LED_INDEX       2   /* LED3 lights up when hot.*/
@@ -115,6 +118,7 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
             /* Never block the sampler: drop and count if the queue is full */
             if (k_msgq_put(&temp_msgq, &s, K_NO_WAIT) != 0) {
                 atomic_inc(&stat_dropped);
+                LOG_WRN("Sample queue full - dropped a reading");
             }
         }
 
@@ -197,6 +201,7 @@ static void button_work_handler(struct k_work *work) {
         (void)k_msgq_put(&temp_msgq, &s, K_NO_WAIT);
     }
 
+    LOG_INF("button: on-demand temperature reading taken");
     gpio_pin_set_dt(&leds[ACK_LED_INDEX], 1);
     k_msleep(500);
     gpio_pin_set_dt(&leds[ACK_LED_INDEX], 0);
@@ -291,12 +296,12 @@ SHELL_CMD_REGISTER(sensorhub, &sub_sensorhub, "Sensor Hub Commands", NULL);
 int main(void) {
 
     if(!device_is_ready(temp_dev)) {
-        printf("SensorHub: Temperature sensor not ready\n");
+        LOG_WRN("SensorHub: Temperature sensor not ready\n");
     }
 
     for( size_t i=0; i < NUM_LEDS; i++) {
         if (!gpio_is_ready_dt(&leds[i])) {
-            printk("SensorHub: LED %u not ready\n", (unsigned int)i);
+            LOG_WRN("SensorHub: LED %u not ready\n", (unsigned int)i);
             return 0;
         }
         gpio_pin_configure_dt(&leds[i], GPIO_OUTPUT_INACTIVE);
@@ -315,7 +320,7 @@ int main(void) {
     gpio_add_callback_dt(&user_button,&button_cb);
 
 
-    printk("SensorHub Ready, Type 'sensorhub' or press TAB at the prompt.\n");
+    LOG_INF("SensorHub Ready. Buffered Logging is Active!.\n");
 
     return 0;
 
