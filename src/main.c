@@ -1,4 +1,5 @@
 #include "syscalls/device.h"
+#include "zephyr/kernel/thread_stack.h"
 #include "zephyr/pm/state.h"
 #include "zephyr/sys/atomic_types.h"
 #include "zephyr/toolchain.h"
@@ -17,12 +18,19 @@
 #include <zephyr/sys/util.h>
 
 
+#define HOT_LED_INDEX       2   /* LED3 lights up when hot.*/
+#define HOT_THRESHOLD_C     30  /* degree Celsius*/
+#define SAMPLE_PERIOD_MS    250
+#define REPORT_PERIOD_MS    500
+#define MSGQ_DEPTH          8
+
+
 /* Node identifiers from the aliases we added in the overlay. Hyphens in an
 * alias become underscores in the macro: "status-led" -> status_led. */
-
 /* Resolve the sensor's device object at compile time */
 #define TEMP_NODE           DT_NODELABEL(temp)
 static const struct device *const temp_dev = DEVICE_DT_GET(TEMP_NODE);
+
 
 static const struct gpio_dt_spec leds[] = {
     GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios),
@@ -32,13 +40,6 @@ static const struct gpio_dt_spec leds[] = {
 };
 
 #define NUM_LEDS    ARRAY_SIZE(leds)
-
-#define HOT_LED_INDEX       2   /* LED3 lights up when hot.*/
-#define HOT_THRESHOLD_C     30  /* degree Celsius*/
-#define SAMPLE_PERIOD_MS    250
-#define REPORT_PERIOD_MS    500
-#define MSGQ_DEPTH          8
-
 
 /* The message that flows from sample thread to reporter thread (copied into the queue) */
 struct temp_sample {
@@ -59,6 +60,43 @@ static atomic_t stat_count          = ATOMIC_INIT(0);   /* processed by reporter
 static atomic_t stat_dropped        = ATOMIC_INIT(0);   /* dropped by sampler */
 
 
+
+
+/* User button gpio specification */
+static const struct gpio_dt_spec user_button = GPIO_DT_SPEC_GET(DT_ALIAS(user_button),gpios);
+static struct gpio_callback button_cb;
+
+#define ACK_LED_INDEX   0
+#define DEBOUNCE_MS     50
+
+static atomic_t stat_button_presses = ATOMIC_INIT(0);
+
+/* Serialize access to the non-reentrant temperature sensor */
+K_MUTEX_DEFINE(sensor_mutex);
+
+/* Dedicated workqueue, gpio callback will access blocking sensor, 
+    so running on it the shared system workqueue is not a good idea 
+*/
+static K_THREAD_STACK_DEFINE(button_wq_stack, 1024);
+static struct k_work_q  button_wq;
+static struct k_work    button_work;
+
+
+/* Serialized Sensor Read */
+static int read_die_temp(struct sensor_value *out) {
+    
+    int rc;
+    k_mutex_lock(&sensor_mutex, K_FOREVER);
+    // making the seesor fetch a snapshot
+    rc = sensor_sample_fetch(temp_dev);
+    if(rc == 0) {
+        rc = sensor_channel_get(temp_dev,SENSOR_CHAN_DIE_TEMP,out);
+    }
+    k_mutex_unlock(&sensor_mutex);
+    return rc;
+
+}
+
 /* ---------Sampler Thread --------- */
 static void sampler_thread(void *p1, void *p2, void *p3) {
 
@@ -70,8 +108,7 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
 
         struct sensor_value t;
 
-        if( (sensor_sample_fetch(temp_dev) == 0) &&
-            (sensor_channel_get(temp_dev, SENSOR_CHAN_DIE_TEMP, &t) == 0) ) 
+        if( read_die_temp(&t) == 0)  
         {
             struct temp_sample s = { .uptime_ms = k_uptime_get(),  .value = t};
 
@@ -126,6 +163,45 @@ static void reporter_thread(void *p1, void *p2, void *p3) {
 
 K_THREAD_DEFINE(sample_id, 1024, sampler_thread, NULL , NULL, NULL, 7, 0, 0);
 K_THREAD_DEFINE(report_id, 1024, reporter_thread, NULL , NULL, NULL, 7, 0, 0);
+
+
+/* Top Half: ISR context, debounded no blocking */
+static void button_pressed_isr(const struct device *port, 
+            struct gpio_callback *cb, gpio_port_pins_t pins ) {
+
+    ARG_UNUSED(port);
+    ARG_UNUSED(cb);
+    ARG_UNUSED(pins);
+
+    static int64_t last_ms; // keeps static count on repeated isrs
+    int64_t now = k_uptime_get();
+    // if time period less than DEBOUNCE, just return
+    if (now - last_ms < DEBOUNCE_MS) {
+        return;
+    }
+    // else we submit it to work-queue and note the updated time
+    last_ms = now;
+    k_work_submit_to_queue(&button_wq, &button_work);
+
+}
+
+
+/* Bottom  Half: runs on our own workqueue, may block */
+static void button_work_handler(struct k_work *work) {
+
+    ARG_UNUSED(work);
+    struct sensor_value t;
+    if(read_die_temp(&t) == 0) {
+        struct temp_sample s = { .uptime_ms = k_uptime_get(), .value = t};
+        (void)k_msgq_put(&temp_msgq, &s, K_NO_WAIT);
+    }
+
+    gpio_pin_set_dt(&leds[ACK_LED_INDEX], 1);
+    k_msleep(500);
+    gpio_pin_set_dt(&leds[ACK_LED_INDEX], 0);
+
+}
+
 
 
 
@@ -223,6 +299,19 @@ int main(void) {
         }
         gpio_pin_configure_dt(&leds[i], GPIO_OUTPUT_INACTIVE);
     }
+
+
+    k_work_queue_init(&button_wq);
+    k_work_queue_start(&button_wq, button_wq_stack, 
+        K_THREAD_STACK_SIZEOF(button_wq_stack), 6, NULL);
+
+    k_work_init(&button_work, button_work_handler);
+
+    gpio_pin_configure_dt(&user_button, GPIO_INPUT);
+    gpio_pin_interrupt_configure_dt(&user_button, GPIO_INT_EDGE_TO_ACTIVE);
+    gpio_init_callback(&button_cb, button_pressed_isr, BIT(user_button.pin));
+    gpio_add_callback_dt(&user_button,&button_cb);
+
 
     printk("SensorHub Ready, Type 'sensorhub' or press TAB at the prompt.\n");
 
