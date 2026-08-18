@@ -26,23 +26,9 @@ LOG_MODULE_REGISTER(sensorhub, LOG_LEVEL_INF);
 #define SAMPLE_PERIOD_MS    250
 #define REPORT_PERIOD_MS    500
 #define MSGQ_DEPTH          8
+#define ACK_LED_INDEX   0
+#define DEBOUNCE_MS     50
 
-
-/* Node identifiers from the aliases we added in the overlay. Hyphens in an
-* alias become underscores in the macro: "status-led" -> status_led. */
-/* Resolve the sensor's device object at compile time */
-#define TEMP_NODE           DT_NODELABEL(temp)
-static const struct device *const temp_dev = DEVICE_DT_GET(TEMP_NODE);
-
-
-static const struct gpio_dt_spec leds[] = {
-    GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios),
-    GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios),
-    GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios),
-    GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios),
-};
-
-#define NUM_LEDS    ARRAY_SIZE(leds)
 
 /* The message that flows from sample thread to reporter thread (copied into the queue) */
 struct temp_sample {
@@ -61,21 +47,16 @@ static atomic_t stat_latest_milli   = ATOMIC_INIT(MILLI_INVALID);
 static atomic_t stat_max_milli      = ATOMIC_INIT(MILLI_INVALID);
 static atomic_t stat_count          = ATOMIC_INIT(0);   /* processed by reporter */ 
 static atomic_t stat_dropped        = ATOMIC_INIT(0);   /* dropped by sampler */
-
-
-
-
-/* User button gpio specification */
-static const struct gpio_dt_spec user_button = GPIO_DT_SPEC_GET(DT_ALIAS(user_button),gpios);
-static struct gpio_callback button_cb;
-
-#define ACK_LED_INDEX   0
-#define DEBOUNCE_MS     50
-
 static atomic_t stat_button_presses = ATOMIC_INIT(0);
+
+
+/* -------- shared serialized resources ---------- */
 
 /* Serialize access to the non-reentrant temperature sensor */
 K_MUTEX_DEFINE(sensor_mutex);
+
+K_TIMER_DEFINE(sample_timer,NULL,NULL);
+
 
 /* Dedicated workqueue, gpio callback will access blocking sensor, 
     so running on it the shared system workqueue is not a good idea 
@@ -83,6 +64,29 @@ K_MUTEX_DEFINE(sensor_mutex);
 static K_THREAD_STACK_DEFINE(button_wq_stack, 1024);
 static struct k_work_q  button_wq;
 static struct k_work    button_work;
+
+/* Node identifiers from the aliases we added in the overlay. Hyphens in an
+* alias become underscores in the macro: "status-led" -> status_led. */
+/* Resolve the sensor's device object at compile time */
+#define TEMP_NODE           DT_NODELABEL(avgtemp)
+static const struct device *const temp_dev = DEVICE_DT_GET(TEMP_NODE);
+
+
+static const struct gpio_dt_spec leds[] = {
+    GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios),
+    GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios),
+    GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios),
+    GPIO_DT_SPEC_GET(DT_ALIAS(led3), gpios),
+};
+
+#define NUM_LEDS    ARRAY_SIZE(leds)
+
+
+
+
+/* User button gpio specification */
+static const struct gpio_dt_spec user_button = GPIO_DT_SPEC_GET(DT_ALIAS(user_button),gpios);
+static struct gpio_callback button_cb;
 
 
 /* Serialized Sensor Read */
@@ -109,6 +113,9 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
 
     while(1) {
 
+
+        k_timer_status_sync(&sample_timer);
+
         struct sensor_value t;
 
         if( read_die_temp(&t) == 0)  
@@ -121,8 +128,6 @@ static void sampler_thread(void *p1, void *p2, void *p3) {
                 LOG_WRN("Sample queue full - dropped a reading");
             }
         }
-
-        k_msleep(SAMPLE_PERIOD_MS);
 
     }
 
@@ -156,6 +161,9 @@ static void reporter_thread(void *p1, void *p2, void *p3) {
             atomic_set(&stat_max_milli,milli);  // single write, plain set is safe
         }
         atomic_inc(&stat_count);
+
+        LOG_DBG("temp %d.%03d C", milli / 1000, (int)(llabs(milli) % 1000));
+
 
     }
 
@@ -246,9 +254,29 @@ static int cmd_stats(const struct shell *sh, size_t argc, char **argv) {
             (unsigned)atomic_get(&stat_button_presses));
 
     print_milli(sh, "latest", (int32_t)atomic_get(&stat_latest_milli));
-    print_milli(sh, "latest", (int32_t)atomic_get(&stat_max_milli));
+    print_milli(sh, "Max", (int32_t)atomic_get(&stat_max_milli));
     return 0;
 }
+
+
+/* Adjust the sampler thread frequency */
+static int cmd_rate(const struct shell *sh, size_t argc, char **argv) {
+ 
+    ARG_UNUSED(argc);
+    char *endptr;
+    long ms = strtol(argv[1],&endptr, 10);
+
+    if(*endptr != '\0' || ms < 50 || ms > 60000) {
+        // should have sane sampling bounds
+        shell_error(sh,"rate must be 50...60000 ms");
+        return -EINVAL;
+    }
+    k_timer_start(&sample_timer, K_MSEC(ms), K_MSEC(ms));
+    shell_print(sh,"sample rate set to %ld ms",ms);
+    LOG_INF("sample rate changed to %ld ms",ms);
+    return 0;
+}
+
 
 /* Sensor hub leds <on|off|toggle> <0-3> --- */
 static int cmd_led(const struct shell* sh, size_t argc, char** argv) {
@@ -287,6 +315,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_sensorhub,
     SHELL_CMD(temp,NULL,"Read the latest on-die temperature.", cmd_temp),
     SHELL_CMD(stats,NULL,"Show sampling statistics.", cmd_stats),
     SHELL_CMD_ARG(led, NULL, "Drive an LED: led <on|off|toggle|blink> <0-3> <blink_count>", cmd_led, 3, 0),
+    SHELL_CMD_ARG(rate, NULL, "Set sample period ms: rate <50-60000>", cmd_rate, 2, 0),
     SHELL_SUBCMD_SET_END
 );
 
@@ -319,6 +348,9 @@ int main(void) {
     gpio_init_callback(&button_cb, button_pressed_isr, BIT(user_button.pin));
     gpio_add_callback_dt(&user_button,&button_cb);
 
+
+    /* Periodic sampling timer */
+    k_timer_start(&sample_timer, K_MSEC(SAMPLE_PERIOD_MS), K_MSEC(SAMPLE_PERIOD_MS));
 
     LOG_INF("SensorHub Ready. Buffered Logging is Active!.\n");
 

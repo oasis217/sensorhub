@@ -1,4 +1,10 @@
 / {
+	avgtemp: avgtemp {
+		compatible = "sensorhub,avg-temp";
+		source = <&temp>;	/* wrap the on-die nrf temperature sensor */
+		window-size = <8>;	/* average the last 8 readings */
+	};
+
 	aliases {
 		status-led = &led0;
 		user-button = &button0;

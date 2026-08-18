@@ -1,0 +1,22 @@
+manifest:
+  defaults:
+    remote: upstream
+
+  remotes:
+    - name: upstream
+      url-base: https://github.com/zephyrproject-rtos 
+    - name: ovais
+      url-base: https://github.com/oasis217
+
+  projects:
+    - name: zephyr
+      revision: v3.7.2
+      import: true #Zephyr + all its modules
+
+    - name: avg_temp
+      remote: ovais
+      revision: main 
+      path: modules/avg_temp 
+
+  self:
+    path: sensorhub 

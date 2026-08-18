@@ -1,0 +1,5 @@
+# Editor/tool caches
+.cache/
+
+#Zephyr build output
+build/
